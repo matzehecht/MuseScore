@@ -30,6 +30,8 @@ PropertyView {
 
     navigationName: "TextSection"
 
+    property alias hint: textField.hint
+
     function focusOnFirst() {
         textField.navigation.requestActive()
     }
