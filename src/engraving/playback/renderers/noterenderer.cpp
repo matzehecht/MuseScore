@@ -40,12 +40,24 @@ using namespace mu::engraving;
 using namespace muse;
 using namespace muse::mpe;
 
+static bool outgoingNoteSoundsInPreviousRepeat(const Note* incomingNote, const RenderingContext& ctx)
+{
+    const PartiallyTiedNoteInfo outgoing = findOutgoingNoteInPreviousRepeat(incomingNote, ctx);
+    if (!outgoing.isValid()) {
+        return false;
+    }
+
+    const int outgoingUtick = outgoing.note->tick().ticks() + outgoing.repeat->utick - outgoing.repeat->tick;
+    return outgoing.note->playsAtUtick(outgoingUtick);
+}
+
 bool NoteRenderer::shouldRender(const Note* note, const RenderingContext& ctx, const muse::mpe::ArticulationMap& articulations)
 {
     if (!note->play()) {
         return false;
     }
 
+    const int noteUtick = ctx.nominalPositionStartTick + ctx.positionTickOffset;
     const Tie* tie = note->tieBack();
 
     if (tie && tie->playSpanner()) {
@@ -56,10 +68,14 @@ bool NoteRenderer::shouldRender(const Note* note, const RenderingContext& ctx, c
         }
 
         if (tie->isPartialTie()) {
-            // Play the partially tied note if there is no outgoing note in the previous repeat
-            if (!findOutgoingNoteInPreviousRepeat(note, ctx).isValid()) {
-                return true;
+            // Play the partially tied note if there is no outgoing note sounding in the previous repeat
+            if (!outgoingNoteSoundsInPreviousRepeat(note, ctx)) {
+                return note->playsAtUtick(noteUtick);
             }
+        } else if (notesInSameRepeat(ctx.score, note, startNote, ctx.positionTickOffset)
+                   && !startNote->playsAtUtick(startNote->tick().ticks() + ctx.positionTickOffset)) {
+            // A tied note follows the note that starts the tie
+            return false;
         }
 
         const Chord* startChord = startNote->chord();
@@ -114,7 +130,7 @@ bool NoteRenderer::shouldRender(const Note* note, const RenderingContext& ctx, c
         return false;
     }
 
-    return true;
+    return note->playsAtUtick(noteUtick);
 }
 
 void NoteRenderer::render(const Note* note, const RenderingContext& ctx, mpe::PlaybackEventList& result)

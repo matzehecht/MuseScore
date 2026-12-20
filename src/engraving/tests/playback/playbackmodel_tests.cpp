@@ -33,6 +33,8 @@
 #include "engraving/dom/part.h"
 #include "engraving/dom/measure.h"
 #include "engraving/dom/chord.h"
+#include "engraving/dom/note.h"
+#include "engraving/dom/segment.h"
 
 #include "engraving/editing/transaction/undoablecommand.h"
 
@@ -79,6 +81,57 @@ protected:
         pattern.emplace(0, std::move(blankSegment));
 
         return pattern;
+    }
+
+    //! Restricts all notes of the given measure (0-based index) to the given repeat passes
+    static void setPlayOnPasses(const Score* score, size_t measureIdx, const std::vector<int>& passes)
+    {
+        const Measure* measure = score->firstMeasure();
+        for (size_t i = 0; measure && i < measureIdx; ++i) {
+            measure = measure->nextMeasure();
+        }
+
+        ASSERT_TRUE(measure);
+
+        for (const Segment* seg = measure->first(SegmentType::ChordRest); seg; seg = seg->next(SegmentType::ChordRest)) {
+            for (const EngravingItem* item : seg->elist()) {
+                if (!item || !item->isChord()) {
+                    continue;
+                }
+
+                for (Note* note : toChord(item)->notes()) {
+                    note->setPlayOnPasses(passes);
+                }
+            }
+        }
+    }
+
+    //! Loads the score into a playback model and returns the number of rendered note events
+    size_t renderedNoteEventCount(Score* score, bool playRepeats = true)
+    {
+        EXPECT_EQ(score->parts().size(), 1);
+        const Part* part = score->parts().at(0);
+
+        m_defaultProfile->setPattern(ArticulationType::Standard, buildTestArticulationPattern());
+        EXPECT_CALL(*m_repositoryMock, defaultProfile(_)).WillRepeatedly(Return(m_defaultProfile));
+
+        PlaybackModel model(modularity::globalCtx());
+        model.profilesRepository.set(m_repositoryMock);
+        model.setPlayRepeats(playRepeats);
+        model.load(score);
+
+        const PlaybackEventsMap& result = model.resolveTrackPlaybackData(part->id(), part->instrumentId()).originEvents;
+
+        size_t noteEventCount = 0;
+        for (const auto& pair : result) {
+            for (const PlaybackEvent& event : pair.second) {
+                if (std::holds_alternative<mpe::NoteEvent>(event)) {
+                    ++noteEventCount;
+                }
+            }
+        }
+
+        return noteEventCount;
     }
 
     ArticulationsProfilePtr m_defaultProfile = nullptr;
@@ -1468,4 +1521,112 @@ TEST_F(Engraving_PlaybackModelTests, Score_Changes_Track_Range)
     EXPECT_TRUE(muse::contains(changedTracks, lastTrackId));
 
     delete score;
+}
+
+/**
+ * @brief PlaybackModelTests_PlayOnPasses
+ * @details repeat_range.mscx has 4 measures with 4 quarter notes each. Measures 2-3 are repeated once,
+ *          so the played order is: 1, 2, 3, 2, 3, 4 (24 notes in total). Measures 2 and 3 are played on passes 1 and 2
+ */
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_NoRestriction)
+{
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_range/repeat_range.mscx");
+    ASSERT_TRUE(score);
+
+    EXPECT_EQ(renderedNoteEventCount(score), 24);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_SecondTimeOnly)
+{
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_range/repeat_range.mscx");
+    ASSERT_TRUE(score);
+
+    // [GIVEN] The notes of measure 2 are played on the second pass only
+    setPlayOnPasses(score, 1, { 2 });
+
+    // [THEN] The 4 notes of measure 2 are silent on the first pass
+    EXPECT_EQ(renderedNoteEventCount(score), 20);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_FirstTimeOnly)
+{
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_range/repeat_range.mscx");
+    ASSERT_TRUE(score);
+
+    // [GIVEN] The notes of measures 2 and 3 are played on the first pass only
+    setPlayOnPasses(score, 1, { 1 });
+    setPlayOnPasses(score, 2, { 1 });
+
+    // [THEN] Both measures are silent on the second pass
+    EXPECT_EQ(renderedNoteEventCount(score), 16);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_AllPassesListed)
+{
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_range/repeat_range.mscx");
+    ASSERT_TRUE(score);
+
+    setPlayOnPasses(score, 1, { 1, 2 });
+
+    EXPECT_EQ(renderedNoteEventCount(score), 24);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_PassNeverReached)
+{
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_range/repeat_range.mscx");
+    ASSERT_TRUE(score);
+
+    // [GIVEN] Measure 2 is only played on a third pass, which never happens
+    setPlayOnPasses(score, 1, { 3 });
+
+    // [THEN] Measure 2 is silent on both of its passes
+    EXPECT_EQ(renderedNoteEventCount(score), 16);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_IgnoredWithoutRepeats)
+{
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_range/repeat_range.mscx");
+    ASSERT_TRUE(score);
+
+    // [GIVEN] Notes restricted to the second pass, with repeat playback turned off
+    setPlayOnPasses(score, 1, { 2 });
+
+    // [THEN] The score plays straight through (4 measures) and no note is muted
+    EXPECT_EQ(renderedNoteEventCount(score, false /*playRepeats*/), 16);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_AfterDaCapo)
+{
+    // [GIVEN] 6 measures with a D.C. al Fine at the end. Measures 1-2 are played twice, in the order 1-6, 1-2
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "da_capo_al_fine/da_capo_al_fine.mscx");
+    ASSERT_TRUE(score);
+
+    EXPECT_EQ(renderedNoteEventCount(score), 32);
+
+    // [WHEN] Measure 1 is restricted to the pass after the D.C.
+    setPlayOnPasses(score, 0, { 2 });
+
+    // [THEN] It is silent the first time
+    EXPECT_EQ(renderedNoteEventCount(score), 28);
+}
+
+TEST_F(Engraving_PlaybackModelTests, PlayOnPasses_TiedNoteFollowsFirstNote)
+{
+    // [GIVEN] A whole note in measure 3 tied to a whole note in measure 4, rendered as one 8-quarter-note event
+    Score* score = ScoreRW::readScore(PLAYBACK_MODEL_TEST_FILES_DIR + "repeat_tempo_changes_and_tie/repeat_tempo_changes_and_tie.mscx");
+    ASSERT_TRUE(score);
+
+    EXPECT_EQ(renderedNoteEventCount(score), 1);
+
+    // [WHEN] The restriction on the tied-to note excludes this pass
+    setPlayOnPasses(score, 3, { 2 });
+
+    // [THEN] The tie still sounds, because a tie follows the note it starts on
+    EXPECT_EQ(renderedNoteEventCount(score), 1);
+
+    // [WHEN] The restriction on the first note of the tie excludes this pass
+    setPlayOnPasses(score, 2, { 2 });
+
+    // [THEN] The whole tie is silent
+    EXPECT_EQ(renderedNoteEventCount(score), 0);
 }

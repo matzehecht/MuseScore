@@ -796,6 +796,10 @@ static void collectNote(EventsHolder& events, const Note* note, const CollectNot
         return;
     }
 
+    if (!note->playsAtUtick(note->tick().ticks() + noteParams.tickOffset)) {
+        return;
+    }
+
     Chord* chord = note->chord();
     const Instrument* instr = chord->part()->instrument(chord->tick());
     MidiInstrumentEffect noteEffect = noteParams.effect;
