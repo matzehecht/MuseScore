@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <map>
+
 #include "engraving/dom/masterscore.h"
 #include "engraving/dom/measure.h"
 #include "engraving/dom/repeatlist.h"
@@ -38,6 +40,8 @@ class Engraving_RepeatTests : public ::testing::Test
 {
 public:
     void repeat(const muse::io::path_t& fileName, const String& ref);
+    void passNumbers(const muse::io::path_t& fileName, const String& ref);
+    void checkPassNumbersAgainstPlayedMeasures(const muse::io::path_t& fileName);
 };
 
 void Engraving_RepeatTests::repeat(const muse::io::path_t& fileName, const String& ref)
@@ -435,4 +439,112 @@ TEST_F(Engraving_RepeatTests, repeat71) {
 TEST_F(Engraving_RepeatTests, repeat72) {
     // Same as repeat70 with a closed volta: it is played after the exhausted repeats as well
     repeat("repeat72.mscx", u"1;2; 1; 3;4;5");
+}
+
+//---------------------------------------------------------
+//   passNumbers
+//    Lists the pass number of every played measure, in playback order
+//---------------------------------------------------------
+
+void Engraving_RepeatTests::passNumbers(const muse::io::path_t& fileName, const String& ref)
+{
+    MasterScore* score = ScoreRW::readScore(REPEAT_DATA_DIR + fileName);
+    ASSERT_TRUE(score);
+
+    score->setExpandRepeats(true);
+
+    const RepeatList& repeats = score->repeatList();
+    StringList sl;
+
+    for (const RepeatSegment* rs : repeats) {
+        const int tickOffset = rs->utick - rs->tick;
+
+        for (const Measure* m : rs->measureList()) {
+            sl.append(String::number(repeats.passNumberAtUtick(m->tick().ticks() + tickOffset)));
+        }
+    }
+
+    String s = sl.join(u";");
+    String ref1 = ref;
+    ref1.replace(u" ", u"");
+
+    EXPECT_EQ(s, ref1);
+
+    delete score;
+}
+
+//---------------------------------------------------------
+//   checkPassNumbersAgainstPlayedMeasures
+//    The pass number of a measure must equal how often that
+//    measure has been played so far, at any tick inside it
+//---------------------------------------------------------
+
+void Engraving_RepeatTests::checkPassNumbersAgainstPlayedMeasures(const muse::io::path_t& fileName)
+{
+    MasterScore* score = ScoreRW::readScore(REPEAT_DATA_DIR + fileName);
+    ASSERT_TRUE(score);
+
+    score->setExpandRepeats(true);
+
+    const RepeatList& repeats = score->repeatList();
+    std::map<const Measure*, int> playCount;
+
+    for (const RepeatSegment* rs : repeats) {
+        const int tickOffset = rs->utick - rs->tick;
+
+        for (const Measure* m : rs->measureList()) {
+            const int expectedPass = ++playCount[m];
+            const int startUtick = m->tick().ticks() + tickOffset;
+            const int lastUtick = m->endTick().ticks() + tickOffset - 1;
+
+            EXPECT_EQ(repeats.passNumberAtUtick(startUtick),
+                      expectedPass) << fileName.toStdString() << " measure " << m->measureNumber() + 1;
+            EXPECT_EQ(repeats.passNumberAtUtick(lastUtick),
+                      expectedPass) << fileName.toStdString() << " measure " << m->measureNumber() + 1;
+        }
+    }
+
+    delete score;
+}
+
+TEST_F(Engraving_RepeatTests, passNumber_simpleRepeat) {
+    // played measures: 1;2; 1;2;3;4;5;6
+    passNumbers("repeat03.mscx", u"1;1; 2;2;1;1;1;1");
+}
+
+TEST_F(Engraving_RepeatTests, passNumber_repeatCount) {
+    // played measures: 1;2;3; 2;3; 2;3;4; 2;3;4;5;6
+    passNumbers("repeat05.mscx", u"1;1;1; 2;2; 3;3;1; 4;4;2;1;1");
+}
+
+TEST_F(Engraving_RepeatTests, passNumber_daCapo) {
+    // played measures: 1;2;3;4;5;6; 1;2;3
+    passNumbers("repeat07.mscx", u"1;1;1;1;1;1; 2;2;2");
+}
+
+TEST_F(Engraving_RepeatTests, passNumber_jumpsAndVoltas) {
+    // played measures: 1;2;3;4; 1;2; 5;6;7;8; 1;2; 9;10; 1;2; 11;12
+    passNumbers("repeat10.mscx", u"1;1;1;1; 2;2; 1;1;1;1; 3;3; 1;1; 4;4; 1;1");
+}
+
+TEST_F(Engraving_RepeatTests, passNumber_matchesPlayedMeasures) {
+    for (int i = 1; i <= 72; ++i) {
+        const std::string number = std::to_string(i);
+        const std::string fileName = "repeat" + std::string(number.size() < 2 ? "0" : "") + number + ".mscx";
+        checkPassNumbersAgainstPlayedMeasures(fileName);
+    }
+}
+
+TEST_F(Engraving_RepeatTests, passNumber_repeatsNotExpanded) {
+    MasterScore* score = ScoreRW::readScore(REPEAT_DATA_DIR + "repeat05.mscx");
+    ASSERT_TRUE(score);
+
+    score->setExpandRepeats(false);
+
+    const RepeatList& repeats = score->repeatList();
+    for (const Measure* m = score->firstMeasure(); m; m = m->nextMeasure()) {
+        EXPECT_EQ(repeats.passNumberAtUtick(m->tick().ticks()), 1);
+    }
+
+    delete score;
 }
